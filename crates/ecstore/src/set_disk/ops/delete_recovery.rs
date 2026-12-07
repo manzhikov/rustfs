@@ -28,6 +28,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod operator;
+pub(crate) mod scoped;
 
 const DISCOVERY_PAGE_SIZE: u32 = 128;
 const MAX_DISCOVERED_TRANSACTIONS: usize = 1_000_000;
@@ -2443,6 +2444,8 @@ mod tests {
         assert!(!historical_marker_replay_allowed(Some(&gate), Some(Uuid::new_v4()), transaction).await);
     }
 
+    include!("delete_recovery/scoped_tests.rs");
+
     #[tokio::test]
     async fn delete_recovery_replays_historical_markers_without_replacing_newer_versions() {
         let bucket = "historical-marker-replay";
@@ -2461,7 +2464,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let incarnation = Some(store.bucket_incarnation_id_from_disk(bucket).await.unwrap());
+        let incarnation_id = store.bucket_incarnation_id_from_disk(bucket).await.unwrap();
+        let incarnation = Some(incarnation_id);
         let set = &store.pools[0].disk_set[0];
         let disks: Vec<_> = set.disk_inventory().await.into_iter().map(Option::unwrap).collect();
         let mut markers = Vec::new();
@@ -2585,10 +2589,9 @@ mod tests {
                 before,
                 "a closed gate must leave the historical marker unpublished"
             );
-            let incarnation = incarnation.unwrap();
             let entries = markers
                 .iter()
-                .map(|(_, record)| format!("{incarnation} {}\n", record.transaction))
+                .map(|(_, record)| format!("{incarnation_id} {}\n", record.transaction))
                 .collect::<String>();
             tokio::fs::write(&gate, entries).await.unwrap();
         }

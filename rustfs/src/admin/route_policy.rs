@@ -404,6 +404,12 @@ pub const ADMIN_ROUTE_POLICY_SPECS: &[AdminRouteSpec] = &[
         RouteRiskLevel::High,
     ),
     admin(
+        HttpMethod::Post,
+        "/rustfs/admin/v4/heal/delete-residue/recover",
+        HEAL,
+        RouteRiskLevel::High,
+    ),
+    admin(
         HttpMethod::Get,
         "/rustfs/admin/v4/heal/replacement-recovery",
         HEAL,
@@ -2573,6 +2579,8 @@ mod tests {
         assert_not_action(HttpMethod::Get, "/rustfs/admin/v4/heal/delete-residue/inspect", SERVER_INFO);
         assert_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", HEAL);
         assert_not_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/discard", SERVER_INFO);
+        assert_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/recover", HEAL);
+        assert_not_action(HttpMethod::Post, "/rustfs/admin/v4/heal/delete-residue/recover", SERVER_INFO);
     }
 
     #[test]
