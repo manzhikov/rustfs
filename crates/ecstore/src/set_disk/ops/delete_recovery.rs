@@ -2571,6 +2571,28 @@ mod tests {
             before
         );
 
+        if let Some(gate) = std::env::var_os("RUSTFS_HISTORICAL_MARKER_APPROVAL_FILE") {
+            let gate = std::path::PathBuf::from(gate);
+            assert!(!gate.exists(), "run the gated fixture with an unused path");
+            assert!(
+                store
+                    .recover_delete_transactions_at_incarnation(bucket, Some(object), incarnation, &HealOpts::default())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                rustfs_filemeta::FileMeta::load(&std::fs::read(root.join(STORAGE_FORMAT_FILE)).unwrap()).unwrap(),
+                before,
+                "a closed gate must leave the historical marker unpublished"
+            );
+            let incarnation = incarnation.unwrap();
+            let entries = markers
+                .iter()
+                .map(|(_, record)| format!("{incarnation} {}\n", record.transaction))
+                .collect::<String>();
+            tokio::fs::write(&gate, entries).await.unwrap();
+        }
+
         let recovered = store
             .recover_delete_transactions_at_incarnation(bucket, Some(object), incarnation, &HealOpts::default())
             .await
