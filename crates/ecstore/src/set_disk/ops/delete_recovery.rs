@@ -219,6 +219,22 @@ fn receipt(state: DeleteRecoveryState) -> bool {
     matches!(state, DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished)
 }
 
+/// This optional rollout gate leaves dry-run available while restricting
+/// live historical adoption to explicitly approved transactions.
+async fn historical_marker_replay_allowed(gate: Option<&std::path::Path>, incarnation: Option<Uuid>, transaction: Uuid) -> bool {
+    use tokio::io::AsyncReadExt as _;
+
+    let Some(gate) = gate else { return true };
+    let Some(incarnation) = incarnation else { return false };
+    let Ok(file) = tokio::fs::File::open(gate).await else { return false };
+    let mut entries = String::new();
+    if file.take(4097).read_to_string(&mut entries).await.is_err() || entries.len() > 4096 {
+        return false;
+    }
+    let identity = format!("{incarnation} {transaction}");
+    entries.lines().any(|entry| entry == identity)
+}
+
 /// A live majority carrying the same marker and receipts for the same
 /// creation distinguishes replay from resurrection after a later purge.
 fn certified_historical_marker(
@@ -1210,6 +1226,21 @@ impl SetDisks {
                     certified_historical_marker(copies, &reference, incarnation, &purge_targets, self.set_drive_count / 2 + 1)
                 } else {
                     None
+                };
+                let historical_marker = if historical_marker.is_some()
+                    && !dry_run
+                    && !historical_marker_replay_allowed(
+                        std::env::var_os("RUSTFS_HISTORICAL_MARKER_APPROVAL_FILE")
+                            .as_deref()
+                            .map(std::path::Path::new),
+                        incarnation,
+                        transaction,
+                    )
+                    .await
+                {
+                    None
+                } else {
+                    historical_marker
                 };
                 let adopts_historical_marker = |copy: &DeleteRecoveryInspection| {
                     copy.state == DeleteRecoveryState::Absent
@@ -2395,6 +2426,21 @@ mod tests {
             }
         }
         files
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_historical_marker_rollout_gate_requires_exact_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("approved");
+        let incarnation = Uuid::new_v4();
+        let transaction = Uuid::new_v4();
+        assert!(!historical_marker_replay_allowed(Some(&gate), Some(incarnation), transaction).await);
+        tokio::fs::write(&gate, format!("{incarnation} {transaction}\n"))
+            .await
+            .unwrap();
+        assert!(historical_marker_replay_allowed(Some(&gate), Some(incarnation), transaction).await);
+        assert!(!historical_marker_replay_allowed(Some(&gate), Some(incarnation), Uuid::new_v4()).await);
+        assert!(!historical_marker_replay_allowed(Some(&gate), Some(Uuid::new_v4()), transaction).await);
     }
 
     #[tokio::test]
