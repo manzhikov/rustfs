@@ -261,6 +261,7 @@ fn expected_admin_route_matrix() -> Vec<RouteMatrixEntry> {
         admin_route(Method::GET, "/v4/heal/delete-residue"),
         admin_route(Method::GET, "/v4/heal/delete-residue/inspect"),
         admin_route(Method::POST, "/v4/heal/delete-residue/discard"),
+        admin_route(Method::POST, "/v4/heal/delete-residue/recover"),
         admin_route(Method::GET, "/v4/heal/replacement-recovery"),
         admin_route(Method::GET, "/v3/tier"),
         admin_route(Method::GET, "/v3/tier-stats"),
@@ -1438,6 +1439,7 @@ fn test_register_routes_cover_representative_admin_paths() {
     assert_route(&router, Method::GET, &admin_path("/v4/heal/delete-residue"));
     assert_route(&router, Method::GET, &admin_path("/v4/heal/delete-residue/inspect"));
     assert_route(&router, Method::POST, &admin_path("/v4/heal/delete-residue/discard"));
+    assert_route(&router, Method::POST, &admin_path("/v4/heal/delete-residue/recover"));
     assert_route(&router, Method::GET, &admin_path("/v4/heal/replacement-recovery"));
 
     assert_route(&router, Method::GET, &admin_path("/v3/tier"));

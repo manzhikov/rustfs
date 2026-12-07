@@ -28,7 +28,8 @@ pub(super) fn register(router: &mut S3Router<AdminOperation>) -> std::io::Result
     let root = format!("{ADMIN_PREFIX}{ROOT}");
     router.insert(Method::GET, &root, AdminOperation(&ResidueOperation::List))?;
     router.insert(Method::GET, &format!("{root}/inspect"), AdminOperation(&ResidueOperation::Inspect))?;
-    router.insert(Method::POST, &format!("{root}/discard"), AdminOperation(&ResidueOperation::Discard))
+    router.insert(Method::POST, &format!("{root}/discard"), AdminOperation(&ResidueOperation::Discard))?;
+    router.insert(Method::POST, &format!("{root}/recover"), AdminOperation(&ResidueOperation::Recover))
 }
 
 #[derive(Deserialize)]
@@ -92,6 +93,7 @@ enum ResidueOperation {
     List,
     Inspect,
     Discard,
+    Recover,
 }
 
 #[async_trait::async_trait]
@@ -118,6 +120,20 @@ impl Operation for ResidueOperation {
                     .await
                     .map_err(ApiError::from)?;
                 response(&preview)
+            }
+            Self::Recover => {
+                if req.uri.query().is_some() {
+                    return Err(admin_error(S3ErrorCode::InvalidArgument, "recover accepts only a JSON body"));
+                }
+                let body =
+                    req.input.store_all_limited(16 * 1024).await.map_err(|_| {
+                        admin_error(S3ErrorCode::InvalidRequest, "marker recovery request too large or unreadable")
+                    })?;
+                let q: crate::storage::storage_api::ecstore_admin::HistoricalMarkerHealRequest = serde_json::from_slice(&body)
+                    .map_err(|_| admin_error(S3ErrorCode::InvalidRequest, "invalid marker recovery request"))?;
+                validate_target(&q.bucket, &q.object)?;
+                let result = store.heal_historical_marker_transactions(q).await.map_err(ApiError::from)?;
+                response(&result)
             }
             Self::Discard => {
                 if req.uri.query().is_some() {

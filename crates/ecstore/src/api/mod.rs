@@ -29,6 +29,7 @@ pub mod diagnostic {
 
 pub mod admin {
     pub use crate::diagnostics::admin_server_info::{get_local_server_property, get_server_info, get_server_info_with_inventory};
+    pub use crate::store::{HistoricalMarkerHealReport, HistoricalMarkerHealRequest, HistoricalMarkerHealTransaction};
 }
 
 pub mod bitrot {

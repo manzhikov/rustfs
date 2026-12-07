@@ -2205,6 +2205,7 @@ mod tests {
                 (http::Method::GET, "/v4/heal/delete-residue"),
                 (http::Method::GET, "/v4/heal/delete-residue/inspect"),
                 (http::Method::POST, "/v4/heal/delete-residue/discard"),
+                (http::Method::POST, "/v4/heal/delete-residue/recover"),
             ] {
                 let path = format!("{prefix}{suffix}");
                 assert!(router.contains_compatible_route(method.clone(), &path));

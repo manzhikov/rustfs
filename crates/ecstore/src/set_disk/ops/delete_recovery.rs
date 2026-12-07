@@ -17,8 +17,8 @@
 
 use crate::disk::error::{DiskError, Result, RpcStatusError};
 use crate::disk::{
-    DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryInspection, DeleteRecoveryState, DeleteTransactionId,
-    DiskAPI, DiskStore,
+    DELETE_RECOVERY_PROTOCOL_VERSION, DeleteRecoveryAction, DeleteRecoveryInspection, DeleteRecoveryJournal, DeleteRecoveryState,
+    DeleteRecoveryVersionIdentity, DeleteTransactionId, DiskAPI, DiskStore,
 };
 use crate::error::StorageError;
 use crate::set_disk::SetDisks;
@@ -28,6 +28,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod operator;
+pub(crate) mod scoped;
 
 const DISCOVERY_PAGE_SIZE: u32 = 128;
 const MAX_DISCOVERED_TRANSACTIONS: usize = 1_000_000;
@@ -219,6 +220,58 @@ fn receipt(state: DeleteRecoveryState) -> bool {
     matches!(state, DeleteRecoveryState::QuorumCommitted | DeleteRecoveryState::CommitFinished)
 }
 
+/// This optional rollout gate leaves dry-run available while restricting
+/// live historical adoption to explicitly approved transactions.
+async fn historical_marker_replay_allowed(gate: Option<&std::path::Path>, incarnation: Option<Uuid>, transaction: Uuid) -> bool {
+    use tokio::io::AsyncReadExt as _;
+
+    let Some(gate) = gate else { return true };
+    let Some(incarnation) = incarnation else { return false };
+    let Ok(file) = tokio::fs::File::open(gate).await else { return false };
+    let mut entries = String::new();
+    if file.take(4097).read_to_string(&mut entries).await.is_err() || entries.len() > 4096 {
+        return false;
+    }
+    let identity = format!("{incarnation} {transaction}");
+    entries.lines().any(|entry| entry == identity)
+}
+
+/// A live majority carrying the same marker and receipts for the same
+/// creation distinguishes replay from resurrection after a later purge.
+fn certified_historical_marker(
+    copies: &[DeleteRecoveryInspection],
+    authority: &DeleteRecoveryJournal,
+    incarnation: Option<Uuid>,
+    purge_targets: &HashSet<Uuid>,
+    write_quorum: usize,
+) -> Option<DeleteRecoveryVersionIdentity> {
+    let expected = authority.historical_marker_identity()?;
+    let marker_id = expected.version_id?;
+    if authority.bucket_incarnation != incarnation || purge_targets.contains(&marker_id) {
+        return None;
+    }
+    let mut votes = 0;
+    for copy in copies {
+        let mut matching_id = copy
+            .current_versions
+            .iter()
+            .filter(|version| version.version_id == Some(marker_id));
+        let Some(observed) = matching_id.next() else { continue };
+        if matching_id.next().is_some() || observed != &expected {
+            return None;
+        }
+        if receipt(copy.state)
+            && copy
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.matches_prepared_authority(authority))
+        {
+            votes += 1;
+        }
+    }
+    (votes >= write_quorum).then_some(expected)
+}
+
 fn validate(inspection: &DeleteRecoveryInspection, object: &str, transaction: Uuid) -> Result<()> {
     if inspection.protocol_version != DELETE_RECOVERY_PROTOCOL_VERSION
         || inspection.id.object != object
@@ -353,7 +406,12 @@ async fn settle_outcome(
     }
     let outcome = if let Some(budget) = scope.budget {
         let admitted = budget.admit(crate::disk::DELETE_RECOVERY_MAX_INSPECTION_ENTRIES)?;
-        let may_publish = matches!(&action, DeleteRecoveryAction::PublishCommit | DeleteRecoveryAction::AdoptCommit { .. });
+        let may_publish = matches!(
+            &action,
+            DeleteRecoveryAction::PublishCommit
+                | DeleteRecoveryAction::AdoptCommit { .. }
+                | DeleteRecoveryAction::AdoptHistoricalMarker { .. }
+        );
         let reply = disk
             .settle_delete_transaction_bounded(
                 bucket,
@@ -1055,6 +1113,14 @@ impl SetDisks {
                 target_absent: journal.target_digest.is_none(),
             })
             .collect::<Vec<_>>();
+        // Preserve the evidence if any journal still refers to purging the
+        // marker, even when that purge does not yet have a commit receipt.
+        let purge_targets = all_states
+            .values()
+            .flatten()
+            .filter_map(|copy| copy.journal.as_ref())
+            .flat_map(|journal| journal.deleted_versions.iter().copied())
+            .collect();
         let mut unresolved = false;
         let mut mutated = false;
         for transaction in transaction_order {
@@ -1152,6 +1218,37 @@ impl SetDisks {
                 let reference = authority
                     .or_else(|| copies.iter().find_map(|state| state.journal.clone()))
                     .ok_or(DiskError::FileCorrupt)?;
+                let historical_marker = if certified_same_transaction
+                    && copies.iter().any(|copy| {
+                        copy.state == DeleteRecoveryState::Absent
+                            && copy.current_digest.is_some()
+                            && !reference.matches_adoption_source(&copy.current_versions)
+                    }) {
+                    certified_historical_marker(copies, &reference, incarnation, &purge_targets, self.set_drive_count / 2 + 1)
+                } else {
+                    None
+                };
+                let historical_marker = if historical_marker.is_some()
+                    && !dry_run
+                    && !historical_marker_replay_allowed(
+                        std::env::var_os("RUSTFS_HISTORICAL_MARKER_APPROVAL_FILE")
+                            .as_deref()
+                            .map(std::path::Path::new),
+                        incarnation,
+                        transaction,
+                    )
+                    .await
+                {
+                    None
+                } else {
+                    historical_marker
+                };
+                let adopts_historical_marker = |copy: &DeleteRecoveryInspection| {
+                    copy.state == DeleteRecoveryState::Absent
+                        && historical_marker
+                            .as_ref()
+                            .is_some_and(|marker| reference.matches_historical_marker_source(&copy.current_versions, marker))
+                };
                 if dry_run {
                     if copies.iter().any(|copy| {
                         if certified_same_transaction
@@ -1163,7 +1260,9 @@ impl SetDisks {
                                 .as_ref()
                                 .is_none_or(|local| !local.matches_prepared_authority(&reference))
                         } else if copy.state == DeleteRecoveryState::Absent {
-                            copy.current_digest.is_some() && !reference.matches_adoption_source(&copy.current_versions)
+                            copy.current_digest.is_some()
+                                && !reference.matches_adoption_source(&copy.current_versions)
+                                && !adopts_historical_marker(copy)
                         } else {
                             !copy.commit_data_safe
                         }
@@ -1182,6 +1281,12 @@ impl SetDisks {
                     |copy| {
                         if receipt(copy.state) && copy.commit_data_safe {
                             return None;
+                        }
+                        if let Some(marker) = historical_marker.as_ref().filter(|_| adopts_historical_marker(copy)) {
+                            return Some(DeleteRecoveryAction::AdoptHistoricalMarker {
+                                authority: Box::new(reference.clone()),
+                                marker: marker.clone(),
+                            });
                         }
                         Some(
                             if copy.state == DeleteRecoveryState::Absent
@@ -2322,6 +2427,212 @@ mod tests {
             }
         }
         files
+    }
+
+    #[tokio::test]
+    async fn delete_recovery_historical_marker_rollout_gate_requires_exact_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("approved");
+        let incarnation = Uuid::new_v4();
+        let transaction = Uuid::new_v4();
+        assert!(!historical_marker_replay_allowed(Some(&gate), Some(incarnation), transaction).await);
+        tokio::fs::write(&gate, format!("{incarnation} {transaction}\n"))
+            .await
+            .unwrap();
+        assert!(historical_marker_replay_allowed(Some(&gate), Some(incarnation), transaction).await);
+        assert!(!historical_marker_replay_allowed(Some(&gate), Some(incarnation), Uuid::new_v4()).await);
+        assert!(!historical_marker_replay_allowed(Some(&gate), Some(Uuid::new_v4()), transaction).await);
+    }
+
+    include!("delete_recovery/scoped_tests.rs");
+
+    #[tokio::test]
+    async fn delete_recovery_replays_historical_markers_without_replacing_newer_versions() {
+        let bucket = "historical-marker-replay";
+        let object = "object";
+        let (dirs, store) = crate::bucket::metadata_sys::test_support::isolated_store_over_temp_disks_with_count(6).await;
+        store.background_cancel_token().expect("fixture background token").cancel();
+        tokio::task::yield_now().await;
+        init_bucket_metadata_sys(store.clone(), Vec::new()).await;
+        store
+            .make_bucket(
+                bucket,
+                &MakeBucketOptions {
+                    versioning_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let incarnation_id = store.bucket_incarnation_id_from_disk(bucket).await.unwrap();
+        let incarnation = Some(incarnation_id);
+        let set = &store.pools[0].disk_set[0];
+        let disks: Vec<_> = set.disk_inventory().await.into_iter().map(Option::unwrap).collect();
+        let mut markers = Vec::new();
+        let mut generations = Vec::new();
+        for (index, present_on_returning_disk) in [true, false].into_iter().enumerate() {
+            generations.push(put(&store, bucket, &[index as u8; 8192], true).await.unwrap());
+            set.disks.write().await[0] = None;
+            let marker = store
+                .delete_object(
+                    bucket,
+                    object,
+                    ObjectOptions {
+                        versioned: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .version_id
+                .unwrap();
+            set.disks.write().await[0] = Some(disks[0].clone());
+            let mut matching_record = None;
+            for entry in std::fs::read_dir(dirs[1].path().join(bucket).join(object)).unwrap() {
+                let path = entry.unwrap().path();
+                let Ok(bytes) = std::fs::read(path.join("delete-prepared")) else { continue };
+                let record: DeleteRecoveryJournal = serde_json::from_slice(&bytes).unwrap();
+                if record.requests.iter().any(|request| request.version_id == Some(marker)) {
+                    matching_record = Some(record);
+                    break;
+                }
+            }
+            let record = matching_record.expect("five online disks retain the marker decision");
+            if present_on_returning_disk {
+                // Model ordinary repair of a marker independently of its transaction journal.
+                let path = dirs[0].path().join(bucket).join(object).join(STORAGE_FORMAT_FILE);
+                let mut meta = rustfs_filemeta::FileMeta::load(&std::fs::read(&path).unwrap()).unwrap();
+                meta.delete_version(&record.requests[0]).unwrap();
+                std::fs::write(path, meta.marshal_msg().unwrap()).unwrap();
+            }
+            markers.push((marker, record));
+        }
+        let newest_body = vec![0x94; 262_144];
+        let newest = put(&store, bucket, &newest_body, true).await.unwrap();
+        let root = dirs[0].path().join(bucket).join(object);
+        let before = rustfs_filemeta::FileMeta::load(&std::fs::read(root.join(STORAGE_FORMAT_FILE)).unwrap()).unwrap();
+
+        for (marker, record) in &markers {
+            let mut copies = Vec::new();
+            for disk in &disks {
+                copies.push(
+                    disk.inspect_delete_transaction(bucket, object, record.transaction)
+                        .await
+                        .unwrap(),
+                );
+            }
+            assert_eq!(copies[0].state, DeleteRecoveryState::Absent);
+            assert_eq!(copies.iter().filter(|copy| receipt(copy.state)).count(), 5);
+            let certified = certified_historical_marker(&copies, record, incarnation, &HashSet::new(), 4).unwrap();
+            assert_eq!(certified.version_id, Some(*marker));
+            assert!(record.matches_historical_marker_source(&copies[0].current_versions, &certified));
+            assert!(certified_historical_marker(&copies[..4], record, incarnation, &HashSet::new(), 4).is_none());
+            let mut conflicting = copies.clone();
+            conflicting[1]
+                .current_versions
+                .iter_mut()
+                .find(|v| v.version_id == Some(*marker))
+                .unwrap()
+                .metadata_digest = [19; 32];
+            assert!(certified_historical_marker(&conflicting, record, incarnation, &HashSet::new(), 4).is_none());
+            assert!(certified_historical_marker(&copies, record, incarnation, &HashSet::from([*marker]), 4).is_none());
+            // A stale fingerprint must not publish metadata or a receipt.
+            let error = disks[0]
+                .settle_delete_transaction(
+                    bucket,
+                    object,
+                    record.transaction,
+                    [0; 32],
+                    DeleteRecoveryAction::AdoptHistoricalMarker {
+                        authority: Box::new(record.clone()),
+                        marker: certified,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, DiskError::OutdatedXLMeta));
+        }
+        let dry_run = store
+            .recover_delete_transactions_at_incarnation(
+                bucket,
+                Some(object),
+                incarnation,
+                &HealOpts {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            dry_run
+                .unwrap()
+                .detail
+                .contains("discovered=2, committed=2, rolled_back=0, reclaimed=0, blocked=0")
+        );
+        assert_eq!(
+            rustfs_filemeta::FileMeta::load(&std::fs::read(root.join(STORAGE_FORMAT_FILE)).unwrap()).unwrap(),
+            before
+        );
+
+        if let Some(gate) = std::env::var_os("RUSTFS_HISTORICAL_MARKER_APPROVAL_FILE") {
+            let gate = std::path::PathBuf::from(gate);
+            assert!(!gate.exists(), "run the gated fixture with an unused path");
+            assert!(
+                store
+                    .recover_delete_transactions_at_incarnation(bucket, Some(object), incarnation, &HealOpts::default())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                rustfs_filemeta::FileMeta::load(&std::fs::read(root.join(STORAGE_FORMAT_FILE)).unwrap()).unwrap(),
+                before,
+                "a closed gate must leave the historical marker unpublished"
+            );
+            let entries = markers
+                .iter()
+                .map(|(_, record)| format!("{incarnation_id} {}\n", record.transaction))
+                .collect::<String>();
+            tokio::fs::write(&gate, entries).await.unwrap();
+        }
+
+        let recovered = store
+            .recover_delete_transactions_at_incarnation(bucket, Some(object), incarnation, &HealOpts::default())
+            .await
+            .unwrap();
+        let recovered = recovered.unwrap();
+        assert!(recovered.detail.contains("discovered=2, committed=2"));
+        assert!(!recovered.delete_recovery.unwrap().has_unresolved());
+        for (marker, record) in &markers {
+            for disk in &disks {
+                let state = disk
+                    .inspect_delete_transaction(bucket, object, record.transaction)
+                    .await
+                    .unwrap();
+                assert_eq!(state.state, DeleteRecoveryState::Absent);
+                let stored = disk
+                    .read_version("", bucket, object, &marker.to_string(), &ReadOptions::default())
+                    .await
+                    .unwrap();
+                assert!(stored.deleted);
+                assert_eq!(stored.mod_time, record.requests[0].mod_time);
+            }
+        }
+        let mut after = rustfs_filemeta::FileMeta::load(&std::fs::read(root.join(STORAGE_FORMAT_FILE)).unwrap()).unwrap();
+        assert_eq!(after.versions.first().unwrap().header.version_id, Some(newest));
+        after
+            .versions
+            .retain(|version| version.header.version_id != Some(markers[1].0));
+        assert_eq!(after, before, "only the missing historical marker may differ");
+        let rerun = store
+            .recover_delete_transactions_at_incarnation(bucket, Some(object), incarnation, &HealOpts::default())
+            .await
+            .unwrap();
+        assert!(rerun.is_none(), "recovery is idempotent");
+        assert_eq!(body(&store, bucket, None).await, newest_body);
+        for (index, version) in generations.into_iter().enumerate() {
+            assert_eq!(body(&store, bucket, Some(version)).await, vec![index as u8; 8192]);
+        }
     }
 
     #[tokio::test]
